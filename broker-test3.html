@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Проверка серверов очереди</title>
+<style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #14161a; color: #eee; font-size: 16px; line-height: 1.4; }
+    h1 { font-size: 20px; margin: 0 0 8px; }
+    ol { margin: 0 0 12px; padding-left: 20px; color: #c9ccd1; }
+    button { width: 100%; padding: 14px; font-size: 18px; border: 0; border-radius: 10px; background: #2e7d32; color: #fff; }
+    button:disabled { background: #555; }
+    #summary { margin-top: 12px; font-weight: 600; white-space: pre-line; }
+    .card { margin-top: 10px; padding: 10px 12px; border-radius: 10px; background: #1f2228; border-left: 6px solid #555; }
+    .name { font-weight: 600; }
+    .host { color: #9aa0a6; font-size: 13px; word-break: break-all; }
+    .state { margin-top: 4px; }
+    .run { border-left-color: #fbc02d; }
+    .ok { border-left-color: #43a047; }
+    .bad { border-left-color: #e53935; }
+</style>
+</head>
+<body>
+<h1>Проверка серверов очереди</h1>
+<ol>
+    <li>Выключите VPN.</li>
+    <li>Нажмите «Проверить» и около полутора минут не сворачивайте страницу.</li>
+    <li>Когда появится итог, сделайте скриншот.</li>
+    <li>Повторите отдельно на мобильном интернете и на Wi-Fi.</li>
+</ol>
+<button id="start" type="button">Проверить</button>
+<div id="summary"></div>
+<div id="list"></div>
+<script>
+'use strict';
+// Бесплатные публичные серверы без регистрации. Каждому отправляется около 60 КБ по одному долгому соединению:
+// так видно «заморозку», при которой подключение проходит, а после первых ~16 КБ сообщения перестают ходить.
+const BROKERS = window.TEST_BROKERS || [
+    { name: 'EMQX, Китай', url: 'wss://broker-cn.emqx.io:8084/mqtt' },
+    { name: 'ConnectMQ', url: 'wss://broker.connectmq.com:8084/mqtt' },
+    { name: 'HiveMQ', url: 'wss://broker.hivemq.com:8884/mqtt' },
+    { name: 'Mosquitto', url: 'wss://test.mosquitto.org:8081/mqtt' },
+    { name: 'Eclipse', url: 'wss://mqtt.eclipseprojects.io:443/mqtt' },
+    { name: 'EMQX (сейчас в очереди)', url: 'wss://broker.emqx.io:8084/mqtt' },
+    { name: 'Tyckr', url: 'wss://mqtt.tyckr.io:8081/mqtt' },
+    { name: 'Coreflux', url: 'wss://iot.coreflux.cloud:443/mqtt' },
+    { name: 'MQTTHQ', url: 'wss://public.mqtthq.com:8084/mqtt' },
+    // --- Новые серверы (добавлены в этом обновлении) ---
+    { name: 'NirbanMQTT', url: 'wss://nirbanmqtt.onrender.com' },
+    { name: 'ITNY Lab (arducamp)', url: 'wss://lab-mqtt.arducamp.com/mqtt' },
+    { name: 'Sondahub', url: 'wss://api.sondahub.com/mqtt' },
+    { name: 'Mecatronica Ibero', url: 'wss://mqtt.mecatronica-ibero.mx/' },
+    // --- Ранее добавленные (с авторизацией) ---
+    { name: 'Shiftr (public/public)', url: 'wss://public.cloud.shiftr.io:443/mqtt', username: 'public', password: 'public' },
+    { name: 'TBMQ (demo)', url: 'wss://demo.tbmq.io:443/mqtt', username: 'demo' },
+];
+const MESSAGES = window.TEST_MESSAGES || 60;
+const INTERVAL = window.TEST_INTERVAL || 1000;               // мс между сообщениями
+const CONNECT_TIMEOUT = window.TEST_CONNECT_TIMEOUT || 15000;
+const STALL = window.TEST_STALL || 10000;                    // столько тишины при неполученных сообщениях — обрыв
+const SIZE = 1024;                                           // байт в одном сообщении
+
+// ---------- маленький MQTT 3.1.1 поверх WebSocket (без внешних библиотек) ----------
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+function str(s) {
+    const b = enc.encode(s);
+    return [b.length >> 8, b.length & 255, ...b];
+}
+
+function packet(first, body) {
+    const head = [first];
+    let n = body.length;
+    do {
+        let d = n % 128;
+        n = Math.floor(n / 128);
+        if (n > 0) d |= 128;
+        head.push(d);
+    } while (n > 0);
+    const out = new Uint8Array(head.length + body.length);
+    out.set(head);
+    out.set(body, head.length);
+    return out;
+}
+
+function connectPacket(id, username, password) {
+    const flags = 0x02 | (username ? 0x80 : 0) | (password ? 0x40 : 0);
+    const body = [ ...str('MQTT'), 4, flags, 0, 60, ...str(id) ];
+    if (username) body.push(...str(username));
+    if (password) body.push(...str(password));
+    return packet(0x10, body);
+}
+
+const subscribePacket = topic => packet(0x82, [0, 1, ...str(topic), 0]);
+
+function publishPacket(topic, payload) {
+    const t = str(topic);
+    const body = new Uint8Array(t.length + payload.length);
+    body.set(t);
+    body.set(payload, t.length);
+    return packet(0x30, body);
+}
+
+function makeParser(onPacket) {
+    let buf = new Uint8Array(0);
+    return chunk => {
+        const joined = new Uint8Array(buf.length + chunk.length);
+        joined.set(buf);
+        joined.set(chunk, buf.length);
+        buf = joined;
+        for (;;) {
+            let len = 0, mult = 1, i = 1, d = 128;
+            while (d & 128) {
+                if (i >= buf.length || i > 4) return;
+                d = buf[i++];
+                len += (d & 127) * mult;
+                mult *= 128;
+            }
+            if (buf.length < i + len) return;
+            const first = buf[0], body = buf.slice(i, i + len);
+            buf = buf.slice(i + len);
+            onPacket(first, body);
+        }
+    };
+}
+
+const randomId = () => Math.random().toString(36).slice(2, 10);
+
+function probe(broker, show) {
+    return new Promise(resolve => {
+        const topic = 'aranara_probe/' + randomId() + randomId();
+        const payload = enc.encode('x'.repeat(SIZE));
+        const started = Date.now();
+        let ws = null, sender = null, done = false;
+        let sent = 0, got = 0, lastGot = 0, connectedMs = 0;
+        const kb = () => Math.round(got * SIZE / 1024);
+
+        const finish = (ok, text) => {
+            if (done) return;
+            done = true;
+            clearInterval(sender);
+            clearTimeout(connectTimer);
+            try { if (ws) ws.close(); } catch (e) {}
+            show(ok ? 'ok' : 'bad', text);
+            resolve(ok);
+        };
+        const report = () => { if (!done) show('run', `идёт: вернулось ${got} из ${MESSAGES} (${kb()} КБ)`); };
+
+        const tick = () => {
+            if (done) return;
+            if (sent > got && Date.now() - lastGot > STALL) {
+                return finish(false, `❌ замолчал: вернулось ${got} из ${sent} (${kb()} КБ)`);
+            }
+            if (sent < MESSAGES) {
+                if (sent === got) lastGot = Date.now();
+                ws.send(publishPacket(topic, payload));
+                sent++;
+                report();
+            } else if (got >= sent) {
+                finish(true, `✅ работает: вернулось ${got} из ${sent} (${kb()} КБ), подключение за ${connectedMs} мс`);
+            }
+        };
+
+        const connectTimer = setTimeout(() => finish(false, '❌ не подключается'), CONNECT_TIMEOUT);
+        show('run', 'подключаюсь…');
+        try {
+            ws = new WebSocket(broker.url, 'mqtt');
+        } catch (e) {
+            return finish(false, '❌ не подключается');
+        }
+        ws.binaryType = 'arraybuffer';
+        const parse = makeParser((first, body) => {
+            const type = first >> 4;
+            if (type === 2) {
+                if (body[1] !== 0) return finish(false, `❌ сервер отказал в подключении (код ${body[1]})`);
+                ws.send(subscribePacket(topic));
+            } else if (type === 9) {
+                if (body[2] === 128) return finish(false, '❌ сервер не дал подписаться');
+                clearTimeout(connectTimer);
+                connectedMs = Date.now() - started;
+                lastGot = Date.now();
+                tick();
+                sender = setInterval(tick, INTERVAL);
+            } else if (type === 3) {
+                const topicLength = (body[0] << 8) | body[1];
+                if (dec.decode(body.subarray(2, 2 + topicLength)) !== topic) return;
+                got++;
+                lastGot = Date.now();
+                report();
+            }
+        });
+        ws.onopen = () => ws.send(connectPacket('probe_' + randomId(), broker.username, broker.password));
+        ws.onmessage = e => parse(new Uint8Array(e.data));
+        ws.onclose = () => finish(false, sent
+            ? `❌ связь разорвана: вернулось ${got} из ${sent} (${kb()} КБ)`
+            : '❌ не подключается');
+    });
+}
+
+const startButton = document.getElementById('start');
+const summary = document.getElementById('summary');
+const list = document.getElementById('list');
+
+function card(broker) {
+    const el = document.createElement('div');
+    el.className = 'card';
+    for (const [cls, text] of [['name', broker.name], ['host', broker.url], ['state', '']]) {
+        const line = document.createElement('div');
+        line.className = cls;
+        line.textContent = text;
+        el.appendChild(line);
+    }
+    list.appendChild(el);
+    return (kind, text) => {
+        el.className = 'card ' + kind;
+        el.lastChild.textContent = text;
+    };
+}
+
+startButton.addEventListener('click', async () => {
+    startButton.disabled = true;
+    list.textContent = '';
+    const network = (navigator.connection && navigator.connection.type) || 'не определён';
+    const when = new Date().toLocaleString('ru-RU');
+    summary.textContent = 'Проверяю, не сворачивайте страницу…';
+    let lock = null;
+    try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+    const results = await Promise.all(BROKERS.map(b => probe(b, card(b))));
+    try { if (lock) await lock.release(); } catch (e) {}
+    const good = BROKERS.filter((b, i) => results[i]).map(b => b.name);
+    summary.textContent = (good.length ? 'Работают: ' + good.join(', ') : 'Ни один сервер не прошёл проверку') +
+        `\nТип сети: ${network} · ${when}`;
+    startButton.disabled = false;
+    startButton.textContent = 'Проверить ещё раз';
+});
+</script>
+</body>
+</html>
